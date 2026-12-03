@@ -1,6 +1,6 @@
 [package]
 name = "moyu-reader"
-version = "0.1.0"
+version = "0.3.1"
 description = "摸鱼阅读 · 代码主题小说阅读器 + 轻量书源下载器"
 authors = ["you"]
 edition = "2021"
