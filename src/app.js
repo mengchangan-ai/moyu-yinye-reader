@@ -26,7 +26,9 @@ const state = {
   page: 0,
   pages: 1,
   anchor: 0, // 当前页首行在这一章里的行号：窗口缩放后靠它回到原地
+  anchorOffset: 0, // 当前页首行在段落中的字符偏移，支持长段落跨页
   reanchor: false, // 下一次 render 是否按 anchor 重新定位
+  pendingAnchor: null, // 重排开始前捕获的锚点，避免切换模式时被中间 resize 改掉
   dir: "v", // v = 上下翻页，h = 左右翻页
   desk: false,
   book: null, // 在线书：{sourceId, bookUrl, title, author, cover, shelfId, cached, total}
@@ -109,76 +111,162 @@ function invalidateLayout() {
   pageCache = null;
 }
 
+// 记录一次布局变化前的阅读位置。只保存“当前页首行”，不保存页码；
+// 页码只对当时的窗口尺寸有效，首行才是跨尺寸稳定的坐标。
+function markReaderReflow() {
+  const ch = state.chapters[state.chapter];
+  if (ch && Array.isArray(ch.lines) && ch.lines.length) {
+    const line = Math.min(Math.max(0, Number(state.anchor) || 0), ch.lines.length - 1);
+    const raw = Math.max(0, Number(state.anchorOffset) || 0);
+    const offset = Math.min(raw, String(ch.lines[line] ?? "").length);
+    state.pendingAnchor = { chapter: state.chapter, line, offset };
+  } else {
+    state.pendingAnchor = null;
+  }
+  state.reanchor = true;
+  invalidateLayout();
+}
+
+// CSS 隐藏/显示工具栏以及原生窗口尺寸变化，都可能要到下一帧才完成。
+// 等两帧再测量，避免在高度为 0 或旧尺寸时把页码夹到第 1 页。
+let reflowToken = 0;
+function scheduleReaderReflow() {
+  const token = ++reflowToken;
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    if (token !== reflowToken) return;
+    render();
+  }));
+}
+
+function pendingAnchorInfo() {
+  if (!state.reanchor) return null;
+  if (state.pendingAnchor && state.pendingAnchor.chapter === state.chapter) {
+    return { line: state.pendingAnchor.line, offset: state.pendingAnchor.offset || 0 };
+  }
+  return { line: state.anchor, offset: state.anchorOffset || 0 };
+}
+
+function cancelPendingReflow() {
+  state.reanchor = false;
+  state.pendingAnchor = null;
+}
+
 function layoutKey(ch) {
   const box = contentBox();
   return [state.chapter, ch.lines.length, Math.round(box.w), Math.round(box.h), state.settings.fontSize].join(":");
 }
 
-// 上下翻页：按**真实渲染高度**切页，不再用 floor(高度 / 行高) 估行数。
-// 原来按「一行一个自然段」估算，可小说里一个自然段就是一行、长段会折成 2~3 个视觉行，
-// 估出来的行数偏多，页面底部被裁掉，翻页就漏字；窗口一缩窄折算得更多，漏得更明显。
-//
-// anchorLine 给定时（窗口缩放/换字号/开关设置条之后），就从那一行开始重新切：
-// 往前倒着切出之前的页、往后正着切出之后的页，这样那一行正好停在页首，
-// 前后翻页仍然首尾相接，既不回退也不漏字。
-function verticalPageStarts(ch, anchorLine) {
+// 上下翻页：按真实渲染高度分页，并允许一个自然段在页底拆开。
+// 之前把一个自然段当成不可拆分的 DOM 行，长段落超出页面高度后会被 overflow:hidden
+// 直接裁掉，下一页又从下一个自然段开始，于是出现“中间文字消失”。
+function verticalPageStarts(ch, anchorInfo) {
   const sig = layoutKey(ch);
   if (pageCache && pageCache.sig === sig) return pageCache;
 
   const flow = $("#flow");
   flow.removeAttribute("style");
-  flow.innerHTML = ch.lines.map(lineHtml).join("");
-
-  const els = flow.children;
-  const n = els.length;
   const box = contentBox();
-  let starts = [0];
-  let anchorPage = 0;
+  if (box.w <= 0 || box.h <= 0) {
+    // CSS 切换/原生缩放的中间帧可能暂时没有可用正文区域。
+    // 不缓存这个结果，下一帧再测量，避免把整本书误判成只有 1 页。
+    return { sig: null, pages: [[]], anchorPage: 0, unstable: true };
+  }
 
-  if (n > 0 && box.h > 0) {
-    const firstTop = els[0].offsetTop;
-    const tops = new Array(n);
-    const heights = new Array(n);
-    for (let i = 0; i < n; i++) {
-      tops[i] = els[i].offsetTop - firstTop;
-      heights[i] = els[i].offsetHeight;
+  flow.innerHTML = "";
+  const tester = document.createElement("div");
+  tester.className = "line";
+  tester.style.cssText = `position:absolute;left:0;top:0;width:${Math.max(1, box.w)}px;visibility:hidden;pointer-events:none;`;
+  flow.appendChild(tester);
+  const measure = (text) => {
+    tester.textContent = text || " ";
+    return tester.offsetHeight;
+  };
+  const fitCount = (text, maxHeight) => {
+    if (!text || maxHeight <= 0) return 0;
+    if (measure(text) <= maxHeight) return text.length;
+    let lo = 1;
+    let hi = text.length;
+    let best = 0;
+    while (lo <= hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (measure(text.slice(0, mid)) <= maxHeight) {
+        best = mid;
+        lo = mid + 1;
+      } else hi = mid - 1;
     }
-    const fits = (from, to) => tops[to] + heights[to] - tops[from] <= box.h;
+    return best;
+  };
 
-    const forward = (from) => {
-      const out = [];
-      let i = from;
-      while (i < n) {
-        out.push(i);
-        let j = i;
-        while (j + 1 < n && fits(i, j + 1)) j++;
-        i = j + 1;
-      }
-      return out;
-    };
-    // 从 anchor 往前倒着切，返回升序的页首列表（最后一页截止到 anchor）
-    const backward = (anchor) => {
-      const out = [];
-      let end = anchor;
-      while (end > 0) {
-        let s = end - 1;
-        while (s > 0 && fits(s - 1, end - 1)) s--;
-        out.unshift(s);
-        end = s;
-      }
-      return out;
-    };
+  const pages = [];
+  let page = [];
+  let used = 0;
+  const pushPage = () => {
+    if (page.length) pages.push(page);
+    page = [];
+    used = 0;
+  };
+  const addFragment = (text, line, start, end, height) => {
+    page.push({ text, line, start, end });
+    used += height;
+  };
 
-    if (anchorLine > 0 && anchorLine < n) {
-      const back = backward(anchorLine);
-      starts = back.concat(forward(anchorLine));
-      anchorPage = back.length;
-    } else {
-      starts = forward(0);
+  for (let line = 0; line < ch.lines.length; line++) {
+    const source = String(ch.lines[line] ?? "");
+    if (!source.length) {
+      const height = measure("");
+      if (page.length && used + height > box.h) pushPage();
+      addFragment("", line, 0, 0, height);
+      continue;
+    }
+
+    let offset = 0;
+    while (offset < source.length) {
+      const rest = source.slice(offset);
+      const available = box.h - used;
+      const fullHeight = measure(rest);
+      if (fullHeight <= available && (page.length || fullHeight <= box.h)) {
+        addFragment(rest, line, offset, source.length, fullHeight);
+        offset = source.length;
+        continue;
+      }
+      if (page.length && available > 0) {
+        const count = fitCount(rest, available);
+        if (count > 0) {
+          const part = rest.slice(0, count);
+          addFragment(part, line, offset, offset + count, measure(part));
+          offset += count;
+        }
+        pushPage();
+        continue;
+      }
+
+      // 单个视觉行就比窗口高时至少推进一个字符，避免极小窗口死循环。
+      const count = fitCount(rest, box.h) || 1;
+      const part = rest.slice(0, count);
+      addFragment(part, line, offset, offset + count, measure(part));
+      offset += count;
+      pushPage();
+    }
+  }
+  pushPage();
+  tester.remove();
+
+  if (!pages.length) pages.push([]);
+  let anchorPage = 0;
+  if (anchorInfo) {
+    const targetLine = Math.max(0, Number(anchorInfo.line) || 0);
+    const targetOffset = Math.max(0, Number(anchorInfo.offset) || 0);
+    const exact = pages.findIndex((items) => items.some((part) =>
+      part.line === targetLine && targetOffset >= part.start && targetOffset < part.end
+    ));
+    if (exact >= 0) anchorPage = exact;
+    else {
+      const next = pages.findIndex((items) => items.some((part) => part.line >= targetLine));
+      anchorPage = next >= 0 ? next : pages.length - 1;
     }
   }
 
-  pageCache = { sig, starts, anchorPage };
+  pageCache = { sig, pages, starts: pages.map((items) => items[0]?.line ?? 0), anchorPage };
   return pageCache;
 }
 
@@ -187,24 +275,29 @@ function renderVertical(ch) {
   content.classList.remove("dir-h");
   const flow = $("#flow");
 
-  if (state.reanchor) invalidateLayout();
-  const layout = verticalPageStarts(ch, state.reanchor ? state.anchor : null);
-  const starts = layout.starts;
-  state.pages = Math.max(1, starts.length);
+  const wasReflow = state.reanchor;
+  const layout = verticalPageStarts(ch, pendingAnchorInfo());
+  if (layout.unstable) {
+    scheduleReaderReflow();
+    return;
+  }
+  const pages = layout.pages;
+  state.pages = Math.max(1, pages.length);
 
   // 窗口/字号变了以后按「首行」重新定位，页码本身已经指向别处了
-  if (state.reanchor) {
+  if (wasReflow) {
     state.reanchor = false;
+    state.pendingAnchor = null;
     state.page = layout.anchorPage;
   }
-  if (state.page >= starts.length) state.page = starts.length - 1;
+  if (state.page >= pages.length) state.page = pages.length - 1;
   if (state.page < 0) state.page = 0;
 
-  const from = starts[state.page];
-  const to = state.page + 1 < starts.length ? starts[state.page + 1] : ch.lines.length;
+  const fragments = pages[state.page] || [];
   flow.removeAttribute("style");
-  flow.innerHTML = ch.lines.slice(from, to).map(lineHtml).join("");
-  state.anchor = from;
+  flow.innerHTML = fragments.map((part) => lineHtml(part.text)).join("");
+  state.anchor = fragments[0]?.line ?? 0;
+  state.anchorOffset = fragments[0]?.start ?? 0;
   $("#gutter").innerHTML = "";
 }
 
@@ -222,6 +315,9 @@ function renderHorizontal(ch) {
   const content = $("#content");
   content.classList.add("dir-h");
   const flow = $("#flow");
+  const wasReflow = state.reanchor;
+  const anchorInfo = pendingAnchorInfo();
+  const anchorLine = anchorInfo?.line ?? state.anchor;
   flow.innerHTML = ch.lines.map(lineHtml).join("");
   $("#gutter").innerHTML = "";
 
@@ -234,16 +330,19 @@ function renderHorizontal(ch) {
   const total = Math.max(1, Math.ceil((flow.scrollWidth + COL_GAP) / step));
   state.pages = total;
 
-  if (state.reanchor) {
+  if (wasReflow) {
     state.reanchor = false;
-    const el = flow.children[Math.min(state.anchor, flow.children.length - 1)];
+    const el = flow.children[Math.min(Math.max(0, anchorLine ?? state.anchor), flow.children.length - 1)];
     state.page = el ? columnOf(el, flow, step) : 0;
+    state.pendingAnchor = null;
+    state.anchorOffset = 0;
   }
   if (state.page >= total) state.page = total - 1;
   if (state.page < 0) state.page = 0;
 
   flow.style.transform = `translateX(${-state.page * step}px)`;
   state.anchor = columnFirstLine(flow, state.page, step);
+  state.anchorOffset = 0;
 }
 
 function chapterOffset(index) {
@@ -348,6 +447,7 @@ function loadLocal(text) {
   state.chapter = 0;
   state.page = 0;
   state.anchor = 0;
+  state.anchorOffset = 0;
   state.reanchor = false;
   const saved = readProgress(state.localProgressKey);
   if (saved) applySavedPosition(saved, state.chapters.length);
@@ -361,6 +461,7 @@ function applySavedPosition(saved, chaptersLength) {
   state.chapter = Math.min(Math.max(0, Number(saved.chapter) || 0), Math.max(0, chaptersLength - 1));
   state.page = Math.max(0, Number(saved.page) || 0);
   state.anchor = Math.max(0, Number(saved.anchor) || 0);
+  state.anchorOffset = Math.max(0, Number(saved.anchorOffset) || 0);
   state.reanchor = saved.anchor != null;
 }
 
@@ -428,7 +529,7 @@ function saveProgress() {
     try {
       localStorage.setItem(
         `yinye.progress:${key}`,
-        JSON.stringify({ chapter: state.chapter, page: state.page, anchor: state.anchor })
+        JSON.stringify({ chapter: state.chapter, page: state.page, anchor: state.anchor, anchorOffset: state.anchorOffset })
       );
     } catch { /* 存储不可用时仍保留书架进度 */ }
   }
@@ -448,6 +549,8 @@ function saveProgress() {
 
 // ---------- 翻页 ----------
 async function nextPage() {
+  // 用户主动翻页优先于尚未完成的窗口重排，避免下一帧又跳回旧锚点。
+  cancelPendingReflow();
   if (state.page + 1 < state.pages) {
     state.page++;
     state.turn = true;
@@ -465,6 +568,7 @@ async function nextPage() {
 }
 
 async function prevPage() {
+  cancelPendingReflow();
   if (state.page > 0) {
     state.page--;
     state.turn = true;
@@ -480,10 +584,12 @@ async function prevPage() {
 }
 
 async function gotoChapter(i) {
+  cancelPendingReflow();
   const target = Math.max(0, Math.min(state.chapters.length - 1, i));
   state.chapter = target;
   state.page = 0;
   state.anchor = 0;
+  state.anchorOffset = 0;
   state.reanchor = false;
   state.turn = true;
   render();
@@ -524,9 +630,8 @@ function setDrawer(open) {
   // 正文宽度变了，等过渡结束重新分页；按首行定位，别让页码跳走
   clearTimeout(setDrawer._t);
   setDrawer._t = setTimeout(() => {
-    invalidateLayout();
-    state.reanchor = true;
-    render();
+    markReaderReflow();
+    scheduleReaderReflow();
   }, 260);
 }
 
@@ -654,9 +759,8 @@ $("#content").addEventListener(
 $("#gearBtn").onclick = () => {
   $("#controls").hidden = !$("#controls").hidden;
   // 设置条一开一关，正文高度就变了：重新分页并停在原来那一行
-  invalidateLayout();
-  state.reanchor = true;
-  requestAnimationFrame(render);
+  markReaderReflow();
+  scheduleReaderReflow();
 };
 
 
@@ -665,9 +769,8 @@ $("#fontPlus").onclick = () => setFont(state.settings.fontSize + 1);
 function setFont(px) {
   state.settings.fontSize = Math.max(8, Math.min(48, px));
   applyFont();
-  invalidateLayout();
-  state.reanchor = true;
-  render();
+  markReaderReflow();
+  scheduleReaderReflow();
   saveSettings();
 }
 function applyFont() {
@@ -707,9 +810,8 @@ function setDir(dir) {
   state.dir = dir;
   document.querySelectorAll("#dirSeg .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.dir === dir));
   // 上下↔左右切换时留在同一行，不要跳回章首
-  invalidateLayout();
-  state.reanchor = true;
-  render();
+  markReaderReflow();
+  scheduleReaderReflow();
   saveSettings();
 }
 
@@ -737,6 +839,8 @@ async function toggleDesk(force) {
     toast("先在书架里打开一本书");
     return;
   }
+  // 先捕获当前页首行，再改 CSS；否则中间的 resize 可能把锚点覆盖掉。
+  markReaderReflow();
   state.desk = on;
   document.body.classList.toggle("desk", on);
   $("#deskExit").hidden = !on;
@@ -754,11 +858,10 @@ async function toggleDesk(force) {
       console.warn("切换桌面模式失败", e);
     }
   }
-  // 摸鱼模式把标题栏/工具栏/状态栏都藏了，正文区变高：重新分页、停在原来那一行
-  invalidateLayout();
-  state.reanchor = true;
+  // 摸鱼模式把标题栏/工具栏/状态栏都藏了，正文区变高：重新分页、停在原来那一行。
+  // 等两帧让 flex 高度稳定，否则小窗口会被测成 0 高度。
+  scheduleReaderReflow();
   requestAnimationFrame(() => {
-    render();
     if (runningInTauri && on) {
       try { TAURI.window.getCurrentWindow().setFocus(); } catch { /* 忽略 */ }
     }
@@ -1062,6 +1165,7 @@ async function openOnlineBook(book) {
       state.chapter = Math.min(Math.max(0, Number(book.lastChapter) || 0), state.chapters.length - 1);
       state.page = 0;
       state.anchor = 0;
+      state.anchorOffset = 0;
       state.reanchor = false;
     }
     state.pages = 1;
@@ -1259,9 +1363,8 @@ function toggleChrome() {
   const status = $("#statusbar");
   if (bar) bar.hidden = hidden;
   if (status && state.view === "reader") status.hidden = hidden;
-  invalidateLayout();
-  state.reanchor = true;
-  requestAnimationFrame(render);
+  markReaderReflow();
+  scheduleReaderReflow();
 }
 
 // 安卓返回键由 MainActivity 转进来：能退一层就退一层，返回 true 表示已处理。
@@ -1317,9 +1420,8 @@ window.addEventListener("resize", () => {
   clearTimeout(resizeTimer);
   // 缩放时窗宽/窗高一直在变，重排后原来的页码已经指向别处：按「首行」重新定位
   resizeTimer = setTimeout(() => {
-    invalidateLayout();
-    state.reanchor = true;
-    render();
+    markReaderReflow();
+    scheduleReaderReflow();
   }, 90);
 });
 
